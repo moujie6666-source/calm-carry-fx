@@ -12,6 +12,9 @@ gamma=10 scoring, which punishes variance hard):
   agent). The bind order is excluded from that ratio by the rules.
 - Fill gate: at least 10 window fills. If fills are short near the
   deadline, small tagged round trips top the count up.
+- Daily loss halt: if equity falls >=0.5% from the New York day's first
+  reading, flatten and take no new entries for the rest of that day
+  (the tiny fill-gate top-up near the deadline is the only exception).
 - No orders in the daily 16:55-17:15 New York rollover pause, and the bot
   flattens before the long New Year closure and before the final cut.
 
@@ -46,6 +49,7 @@ PAIRS = {
     "EUR-GBP": "EURGBP",
 }
 NOTIONAL_FRAC = 0.03
+DAILY_LOSS_HALT = 0.005  # -0.5% equity in a NY day -> flatten, stop entries
 TP, SL, MAX_HOLD_S = 0.0015, 0.0010, 4 * 3600
 POLL_S = 60
 MIN_SAMPLES = 15
@@ -164,9 +168,32 @@ def close_position(state, why):
     state["position"] = None
 
 
+def daily_halted(state):
+    """True once today's equity is down >= DAILY_LOSS_HALT from day start."""
+    if DRY or not KEY:
+        return False
+    day = ny_now().date().isoformat()
+    eq = equity()
+    if state.get("day") != day:
+        state["day"] = day
+        state["day_start_equity"] = eq
+        state["halted_day"] = None
+    start = state.get("day_start_equity") or eq
+    if start > 0 and eq <= start * (1 - DAILY_LOSS_HALT):
+        if state.get("halted_day") != day:
+            print(f"daily loss halt: equity {eq:.2f} vs day start "
+                  f"{start:.2f}", flush=True)
+        state["halted_day"] = day
+    return state.get("halted_day") == day
+
+
 def tick(state):
     now = time.time()
+    halted = daily_halted(state)
     pos = state["position"]
+    if halted and pos and market_open():
+        close_position(state, "daily loss halt flatten")
+        return
     if pos:
         px = kraken_price(PAIRS[pos["base"]])
         if px:
@@ -201,7 +228,7 @@ def tick(state):
         z = (px - mu) / sd
         if abs(z) >= 1.5 and (best is None or abs(z) > abs(best[2])):
             best = (base, px, z)
-    if best:
+    if best and not halted:
         base, px, z = best
         side = "sell" if z > 0 else "buy"
         # Notional ~3% of equity; qty is in base currency units.

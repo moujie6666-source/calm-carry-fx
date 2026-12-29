@@ -46,7 +46,8 @@ PAIRS = {
     "AUD-USD": "AUDUSD",
     "USD-CAD": "USDCAD",
     "USD-CHF": "USDCHF",
-    "EUR-GBP": "EURGBP",
+    # EUR-GBP dropped: no KRAKEN route on predicted (MASSIVE_FX only),
+    # and guessing the suffix caused a 422. Five majors are plenty.
 }
 NOTIONAL_FRAC = 0.03
 DAILY_LOSS_HALT = 0.005  # -0.5% equity in a NY day -> flatten, stop entries
@@ -56,7 +57,7 @@ MIN_SAMPLES = 15
 USER_AGENT = "calm-carry-fx/1.0"
 
 
-def http(method, url, body=None, auth=False):
+def http(method, url, body=None, auth=False, retries=3):
     req = urllib.request.Request(url, method=method)
     req.add_header("User-Agent", USER_AGENT)
     req.add_header("Accept", "application/json")
@@ -66,17 +67,22 @@ def http(method, url, body=None, auth=False):
         req.add_header("Content-Type", "application/json")
     if auth:
         req.add_header("Authorization", f"Bearer {KEY}")
-    try:
-        with urllib.request.urlopen(req, data=data, timeout=25) as r:
-            return r.status, json.loads(r.read() or b"{}")
-    except urllib.error.HTTPError as e:
+    last = None
+    for attempt in range(retries if method == "GET" else 1):
         try:
-            return e.code, json.loads(e.read() or b"{}")
-        except Exception:
-            return e.code, {}
-    except Exception as e:  # network hiccup: caller retries next tick
-        print("http error:", e, flush=True)
-        return 0, {}
+            with urllib.request.urlopen(req, data=data, timeout=25) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"{}")
+            except Exception:
+                return e.code, {}
+        except Exception as e:  # predicted API drops connections often
+            last = e
+            if attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
+    print("http error:", last, flush=True)
+    return 0, {}
 
 
 def kraken_price(pair):
@@ -125,19 +131,19 @@ def equity():
     return float(d.get("equity") or 100_000)
 
 
+# Verified listed KRAKEN routes for the five traded majors. Hardcoded
+# because GET /v1/instruments repeatedly drops the connection
+# (RemoteDisconnected / IncompleteRead); never guess a suffix for a
+# pair not in this table (a guessed EUR-GBP.KRAKEN was rejected 422).
+SYMBOLS = {base: base + ".KRAKEN" for base in PAIRS}
+
+
 def fx_symbol(base):
-    """Resolve the listed symbol, preferring the KRAKEN route."""
-    if DRY or not KEY:
-        return base + ".KRAKEN"
-    _, d = http("GET", f"{API}/v1/instruments?asset_class=fx", auth=True)
-    items = d.get("instruments") or d.get("items") or []
-    matches = [it["symbol"] for it in items
-               if it.get("symbol", "").startswith(base + ".")
-               and it.get("tradable", True)]
-    for sym in matches:
-        if sym.endswith(".KRAKEN"):
-            return sym
-    return matches[0] if matches else base + ".KRAKEN"
+    sym = SYMBOLS.get(base)
+    if not sym:
+        print(f"fx_symbol: no verified route for {base}, skipping",
+              flush=True)
+    return sym
 
 
 def place_order(state, symbol, side, qty, why):
@@ -151,21 +157,31 @@ def place_order(state, symbol, side, qty, why):
           flush=True)
     if DRY:
         state["fills"] += 1
-        return {"dry_run": True}
+        return True
     status, resp = http("POST", f"{API}/v1/orders", body, auth=True)
+    if status == 0:  # disconnect: same client_order_id is idempotent
+        time.sleep(3)
+        status, resp = http("POST", f"{API}/v1/orders", body, auth=True)
     order = resp.get("order") or {}
+    accepted = 200 <= status < 300 and order.get("status") not in (
+        "rejected", "cancelled", "expired")
     print(" ->", status, "filled", order.get("filled_qty"),
-          order.get("status"), flush=True)
-    if float(order.get("filled_qty") or 0) > 0:
+          order.get("status"), "" if accepted else
+          json.dumps(resp)[:300], flush=True)
+    # 202 accepted market orders fill asynchronously (filled_qty is 0
+    # in the response), so count acceptance as the fill.
+    if accepted:
         state["fills"] += 1
-    return resp
+    return accepted
 
 
 def close_position(state, why):
     pos = state["position"]
     side = "sell" if pos["side"] == "buy" else "buy"
-    place_order(state, pos["symbol"], side, pos["qty"], why)
-    state["position"] = None
+    if place_order(state, pos["symbol"], side, pos["qty"], why):
+        state["position"] = None
+    else:
+        print("close not accepted, keeping position to retry", flush=True)
 
 
 def daily_halted(state):
@@ -236,10 +252,15 @@ def tick(state):
         if base.startswith("USD-"):
             qty = equity() * NOTIONAL_FRAC
         sym = fx_symbol(base)
-        place_order(state, sym, side, qty, f"open {base} z={z:.2f} px={px}")
-        state["position"] = {"base": base, "symbol": sym, "side": side,
-                             "qty": max(1, int(round(qty))), "entry": px,
-                             "opened": now}
+        if not sym:
+            return
+        if place_order(state, sym, side, qty,
+                       f"open {base} z={z:.2f} px={px}"):
+            state["position"] = {"base": base, "symbol": sym, "side": side,
+                                 "qty": max(1, int(round(qty))),
+                                 "entry": px, "opened": now}
+        else:
+            print("open not accepted, no position recorded", flush=True)
         return
     # Fill-gate top-up: <36h left and fills short of 12 -> small round trip.
     hours_left = (DEADLINE - datetime.now(timezone.utc)).total_seconds() / 3600
@@ -248,6 +269,8 @@ def tick(state):
         if px:
             qty = equity() * 0.01 / px
             sym = fx_symbol("EUR-USD")
+            if not sym:
+                return
             place_order(state, sym, "buy", qty, "fill top-up buy")
             time.sleep(5)
             place_order(state, sym, "sell", qty, "fill top-up sell")
